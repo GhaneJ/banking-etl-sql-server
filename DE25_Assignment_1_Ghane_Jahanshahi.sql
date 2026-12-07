@@ -218,9 +218,87 @@ BEGIN
         EmailErrorMessage NVARCHAR(2048) NULL
     );
 END;
+
+-- Email notifications are initially disabled until configured.
+IF OBJECT_ID(N'dbo.EtlEmailSettings', N'U') IS NULL
+BEGIN
+    CREATE TABLE dbo.EtlEmailSettings (
+        SettingsId INT NOT NULL PRIMARY KEY CHECK (SettingsId = 1),
+        Enabled BIT NOT NULL,
+        MailProfile SYSNAME NULL,
+        Recipients NVARCHAR(4000) NULL
+    );
+END;
+
+IF NOT EXISTS (SELECT 1 FROM dbo.EtlEmailSettings WHERE SettingsId = 1)
+BEGIN
+    INSERT INTO dbo.EtlEmailSettings (SettingsId, Enabled, MailProfile, Recipients)
+    VALUES (1, 0, NULL, NULL);
+END;
 GO
 
 -- 2. Ditt jobbsteg (Stored Procedure):
+CREATE OR ALTER PROCEDURE dbo.usp_NotifyEtlRun
+    @RunId BIGINT
+AS
+BEGIN
+    SET NOCOUNT ON;
+
+    DECLARE @Enabled BIT;
+    DECLARE @Profile SYSNAME;
+    DECLARE @Recipients NVARCHAR(4000);
+    DECLARE @Subject NVARCHAR(255);
+    DECLARE @Body NVARCHAR(MAX);
+
+    SELECT @Enabled = Enabled, @Profile = MailProfile, @Recipients = Recipients
+    FROM dbo.EtlEmailSettings
+    WHERE SettingsId = 1;
+
+    IF ISNULL(@Enabled, 0) = 0
+       OR NULLIF(@Profile, N'') IS NULL
+       OR NULLIF(LTRIM(RTRIM(@Recipients)), N'') IS NULL
+    BEGIN
+        UPDATE dbo.EtlExecutionLog
+        SET EmailStatus = 'NotConfigured'
+        WHERE RunId = @RunId;
+        RETURN;
+    END;
+
+    SELECT
+        @Subject = CONCAT(N'Banking ETL ', Status, N' - ', YearMonth),
+        @Body = CONCAT(
+            N'Status: ', Status, CHAR(13), CHAR(10),
+            N'Month: ', YearMonth, CHAR(13), CHAR(10),
+            N'Source table: dbo.', SourceTable, CHAR(13), CHAR(10),
+            N'Output table: dbo.', TargetTable, CHAR(13), CHAR(10),
+            N'Staged rows: ', COALESCE(CONVERT(NVARCHAR(20), StagedRows), N'Unavailable'), CHAR(13), CHAR(10),
+            N'Processed rows: ', COALESCE(CONVERT(NVARCHAR(20), OutputRows), N'Unavailable'), CHAR(13), CHAR(10),
+            N'Previous-rate fallback rows: ', COALESCE(CONVERT(NVARCHAR(20), FallbackRateRows), N'Unavailable'), CHAR(13), CHAR(10),
+            N'Warning: ', COALESCE(WarningMessage, N'None'), CHAR(13), CHAR(10),
+            N'Error: ', COALESCE(ErrorMessage, N'None')
+        )
+    FROM dbo.EtlExecutionLog
+    WHERE RunId = @RunId;
+
+    BEGIN TRY
+        EXEC msdb.dbo.sp_send_dbmail
+            @profile_name = @Profile,
+            @recipients = @Recipients,
+            @subject = @Subject,
+            @body = @Body;
+
+        UPDATE dbo.EtlExecutionLog
+        SET EmailStatus = 'Queued', EmailErrorMessage = NULL
+        WHERE RunId = @RunId;
+    END TRY
+    BEGIN CATCH
+        UPDATE dbo.EtlExecutionLog
+        SET EmailStatus = 'Failed', EmailErrorMessage = ERROR_MESSAGE()
+        WHERE RunId = @RunId;
+    END CATCH;
+END;
+GO
+
 CREATE OR ALTER PROCEDURE dbo.usp_GenerateLoanProfitEstimates
     @YearMonth CHAR(6) = NULL
 AS
@@ -440,6 +518,7 @@ IF @@ROWCOUNT <> @OutputRows
             WarningMessage = @Warning
         WHERE RunId = @RunId;
 
+        EXEC dbo.usp_NotifyEtlRun @RunId = @RunId;
 
         SELECT @RunId AS RunId,
                @YearMonth AS YearMonth,
@@ -462,6 +541,7 @@ IF @@ROWCOUNT <> @OutputRows
             ErrorMessage = ERROR_MESSAGE()
         WHERE RunId = @RunId;
 
+        EXEC dbo.usp_NotifyEtlRun @RunId = @RunId;
         THROW;
     END CATCH;
 END;
