@@ -547,3 +547,75 @@ IF @@ROWCOUNT <> @OutputRows
 END;
 GO
 
+-- 3. Ditt SQL Agent-jobb:
+-- Monthly schedule: day 2 at 08:00 server time.
+IF CONVERT(INT, SERVERPROPERTY('EngineEdition')) IN (4, 5)
+BEGIN
+    PRINT N'SQL Server Agent is unavailable on this engine. Job creation skipped.';
+END
+ELSE
+BEGIN
+    BEGIN TRY
+        DECLARE @JobName SYSNAME = N'Banking ETL - Monthly Loan Profit';
+        DECLARE @ScheduleName SYSNAME = N'Banking ETL - Day 2 at 08:00';
+        DECLARE @JobId UNIQUEIDENTIFIER;
+
+        IF NOT EXISTS (SELECT 1 FROM msdb.dbo.sysjobs WHERE name = @JobName)
+        BEGIN
+            EXEC msdb.dbo.sp_add_job
+                @job_name = @JobName,
+                @enabled = 1,
+                @description = N'Runs monthly BankingEtlDb loan-profit ETL and writes audit/email status.';
+        END;
+
+        SELECT @JobId = job_id FROM msdb.dbo.sysjobs WHERE name = @JobName;
+
+        IF NOT EXISTS (
+            SELECT 1 FROM msdb.dbo.sysjobsteps
+            WHERE job_id = @JobId AND step_name = N'Generate loan profit estimates'
+        )
+        BEGIN
+            EXEC msdb.dbo.sp_add_jobstep
+                @job_name = @JobName,
+                @step_name = N'Generate loan profit estimates',
+                @subsystem = N'TSQL',
+                @database_name = N'BankingEtlDb',
+                @command = N'EXEC dbo.usp_GenerateLoanProfitEstimates;',
+                @on_success_action = 1,
+                @on_fail_action = 2;
+        END;
+
+        IF NOT EXISTS (SELECT 1 FROM msdb.dbo.sysschedules WHERE name = @ScheduleName)
+        BEGIN
+            EXEC msdb.dbo.sp_add_schedule
+                @schedule_name = @ScheduleName,
+                @enabled = 1,
+                @freq_type = 16,
+                @freq_interval = 2,
+                @freq_recurrence_factor = 1,
+                @active_start_time = 80000;
+        END;
+
+        IF NOT EXISTS (
+            SELECT 1 FROM msdb.dbo.sysjobschedules AS js
+            JOIN msdb.dbo.sysschedules AS s ON s.schedule_id = js.schedule_id
+            WHERE js.job_id = @JobId AND s.name = @ScheduleName
+        )
+        BEGIN
+            EXEC msdb.dbo.sp_attach_schedule
+                @job_name = @JobName,
+                @schedule_name = @ScheduleName;
+        END;
+
+        IF NOT EXISTS (SELECT 1 FROM msdb.dbo.sysjobservers WHERE job_id = @JobId)
+        BEGIN
+            EXEC msdb.dbo.sp_add_jobserver @job_name = @JobName;
+        END;
+
+        PRINT N'SQL Server Agent job is configured (check that the Agent service is running).';
+    END TRY
+    BEGIN CATCH
+        PRINT CONCAT(N'Agent job creation was unavailable: ', ERROR_MESSAGE());
+    END CATCH;
+END;
+GO
