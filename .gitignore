@@ -1,0 +1,27 @@
+# Local configuration and credentials
+.env
+.env.*
+!.env.example
+*secret*
+*credentials*
+
+# SQL Server backups and exports
+*.bak
+*.bacpac
+*.dacpac
+*.bcp
+
+# Editor and OS files
+.vs/
+.vscode/
+*.suo
+*.user
+*.log
+.DS_Store
+Thumbs.db
+
+# Private execution evidence and local archives
+*Evidence*.pdf
+*Evidence*.docx
+screenshots/
+*.zip
