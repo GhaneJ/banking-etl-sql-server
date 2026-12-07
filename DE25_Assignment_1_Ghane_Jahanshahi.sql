@@ -132,4 +132,90 @@ WHERE NOT EXISTS (
     SELECT 1 FROM dbo.CarInformation_202505 AS t
     WHERE t.RecordID = v.RecordID
 );
+
+-- November 2026 sample data reuses the five May records.
+IF OBJECT_ID(N'dbo.CarInformation_202611', N'U') IS NULL
+BEGIN
+    CREATE TABLE dbo.CarInformation_202611 (
+        RecordID INT NOT NULL PRIMARY KEY,
+        CarModel VARCHAR(100),
+        EnergyClass VARCHAR(20),
+        ManufactureYear INT,
+        BasePrice DECIMAL(10,2),
+        FileMonth DATE,
+        CustomerRiskTier VARCHAR(20),
+        CONSTRAINT FK_CarInfo_202611_Energy FOREIGN KEY (EnergyClass)
+            REFERENCES dbo.EnergyClassMargin(EnergyClass),
+        CONSTRAINT FK_CarInfo_202611_Risk FOREIGN KEY (CustomerRiskTier)
+            REFERENCES dbo.CreditRiskTier(RiskTier)
+    );
+END;
+
+INSERT INTO dbo.CarInformation_202611 (
+    RecordID, CarModel, EnergyClass, ManufactureYear,
+    BasePrice, FileMonth, CustomerRiskTier
+)
+SELECT
+    m.RecordID, m.CarModel, m.EnergyClass, m.ManufactureYear,
+    m.BasePrice, CONVERT(DATE, '2026-11-01'), m.CustomerRiskTier
+FROM dbo.CarInformation_202505 AS m
+WHERE NOT EXISTS (
+    SELECT 1 FROM dbo.CarInformation_202611 AS t
+    WHERE t.RecordID = m.RecordID
+);
+
+-- Key constraints for an existing November source table.
+IF NOT EXISTS (
+    SELECT 1 FROM sys.key_constraints
+    WHERE parent_object_id = OBJECT_ID(N'dbo.CarInformation_202611') AND type = 'PK'
+)
+BEGIN
+    ALTER TABLE dbo.CarInformation_202611
+        ADD CONSTRAINT PK_CarInfo_202611 PRIMARY KEY (RecordID);
+END;
+
+IF NOT EXISTS (
+    SELECT 1 FROM sys.foreign_key_columns AS fkc
+    WHERE fkc.parent_object_id = OBJECT_ID(N'dbo.CarInformation_202611')
+      AND fkc.parent_column_id = COLUMNPROPERTY(
+          OBJECT_ID(N'dbo.CarInformation_202611'), 'EnergyClass', 'ColumnId')
+)
+BEGIN
+    ALTER TABLE dbo.CarInformation_202611
+        ADD CONSTRAINT FK_CarInfo_202611_Energy FOREIGN KEY (EnergyClass)
+        REFERENCES dbo.EnergyClassMargin(EnergyClass);
+END;
+
+IF NOT EXISTS (
+    SELECT 1 FROM sys.foreign_key_columns AS fkc
+    WHERE fkc.parent_object_id = OBJECT_ID(N'dbo.CarInformation_202611')
+      AND fkc.parent_column_id = COLUMNPROPERTY(
+          OBJECT_ID(N'dbo.CarInformation_202611'), 'CustomerRiskTier', 'ColumnId')
+)
+BEGIN
+    ALTER TABLE dbo.CarInformation_202611
+        ADD CONSTRAINT FK_CarInfo_202611_Risk FOREIGN KEY (CustomerRiskTier)
+        REFERENCES dbo.CreditRiskTier(RiskTier);
+END;
+
+IF OBJECT_ID(N'dbo.EtlExecutionLog', N'U') IS NULL
+BEGIN
+    CREATE TABLE dbo.EtlExecutionLog (
+        RunId BIGINT IDENTITY(1,1) NOT NULL PRIMARY KEY,
+        YearMonth CHAR(6) NOT NULL,
+        SourceTable SYSNAME NOT NULL,
+        TargetTable SYSNAME NOT NULL,
+        StartedAt DATETIME2(0) NOT NULL DEFAULT SYSDATETIME(),
+        FinishedAt DATETIME2(0) NULL,
+        Status VARCHAR(16) NOT NULL,
+        StagedRows INT NULL,
+        OutputRows INT NULL,
+        FallbackRateRows INT NULL,
+        WarningMessage NVARCHAR(2000) NULL,
+        ErrorNumber INT NULL,
+        ErrorMessage NVARCHAR(2048) NULL,
+        EmailStatus VARCHAR(20) NOT NULL DEFAULT 'NotConfigured',
+        EmailErrorMessage NVARCHAR(2048) NULL
+    );
+END;
 GO
