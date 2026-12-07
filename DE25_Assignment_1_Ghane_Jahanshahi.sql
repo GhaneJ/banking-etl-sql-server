@@ -226,24 +226,138 @@ CREATE OR ALTER PROCEDURE dbo.usp_GenerateLoanProfitEstimates
 AS
 BEGIN
     SET NOCOUNT ON;
+    SET XACT_ABORT ON;
+
+    DECLARE @SourceTable SYSNAME;
+    DECLARE @TargetTable SYSNAME;
+    DECLARE @SQL NVARCHAR(MAX);
+    DECLARE @RunId BIGINT;
+    DECLARE @LockName NVARCHAR(255);
+    DECLARE @LockResult INT;
+    DECLARE @StagedRows INT = 0;
+    DECLARE @OutputRows INT = 0;
+    DECLARE @FallbackRows INT = 0;
+    DECLARE @Warning NVARCHAR(2000);
+    DECLARE @ErrorMessage NVARCHAR(2048);
+    -- Reference example: 36 monthly payments and 10% depreciation.
+    DECLARE @SamplePaymentMonths INT = 36;
+    DECLARE @SampleDepreciationRate DECIMAL(5,2) = 0.10;
 
     IF @YearMonth IS NULL
         SET @YearMonth = CONVERT(CHAR(6), GETDATE(), 112);
 
-    IF TRY_CONVERT(DATE, @YearMonth + '01', 112) IS NULL
-        THROW 50001, 'Invalid month. Expected YYYYMM.', 1;
+    SET @SourceTable = N'CarInformation_' + @YearMonth;
+    SET @TargetTable = N'LoanProfitEstimates_' + @YearMonth;
+    SET @LockName = N'BankingETL_' + @YearMonth;
 
-    DECLARE @SourceTable SYSNAME = N'CarInformation_' + @YearMonth;
-    DECLARE @TargetTable SYSNAME = N'LoanProfitEstimates_' + @YearMonth;
-    DECLARE @SQL NVARCHAR(MAX);
+    INSERT INTO dbo.EtlExecutionLog (YearMonth, SourceTable, TargetTable, Status)
+    VALUES (@YearMonth, @SourceTable, @TargetTable, 'Running');
+    SET @RunId = SCOPE_IDENTITY();
 
-    IF OBJECT_ID(N'dbo.' + @SourceTable, N'U') IS NULL
-        THROW 50002, 'Monthly source table was not found.', 1;
+    BEGIN TRY
+        IF TRY_CONVERT(DATE, @YearMonth + '01', 112) IS NULL
+            THROW 50001, 'Invalid month. Expected YYYYMM.', 1;
 
-    SET @SQL = CAST(N'' AS NVARCHAR(MAX)) + N'
-IF OBJECT_ID(N''dbo.' + @TargetTable + N''', N''U'') IS NOT NULL
-    DROP TABLE dbo.' + QUOTENAME(@TargetTable) + N';
+        IF OBJECT_ID(N'dbo.' + @SourceTable, N'U') IS NULL
+        BEGIN
+            SET @ErrorMessage = N'Source table dbo.' + @SourceTable + N' was not found.';
+            THROW 50002, @ErrorMessage, 1;
+        END;
 
+        IF EXISTS (
+            SELECT 1 FROM (VALUES
+                (N'RecordID'), (N'CarModel'), (N'EnergyClass'),
+                (N'ManufactureYear'), (N'BasePrice'), (N'FileMonth'),
+                (N'CustomerRiskTier')
+            ) AS needed(ColumnName)
+            WHERE NOT EXISTS (
+                SELECT 1 FROM sys.columns AS sc
+                WHERE sc.object_id = OBJECT_ID(N'dbo.' + @SourceTable)
+                  AND sc.name = needed.ColumnName
+            )
+        )
+            THROW 50014, 'The monthly source table is missing required columns.', 1;
+
+        BEGIN TRANSACTION;
+
+        -- An exclusive monthly lock and transaction protect each load.
+        EXEC @LockResult = sys.sp_getapplock
+            @Resource = @LockName,
+            @LockMode = 'Exclusive',
+            @LockOwner = 'Transaction',
+            @LockTimeout = 30000;
+
+        IF @LockResult < 0
+            THROW 50011, 'Could not acquire the monthly ETL lock.', 1;
+
+        -- NVARCHAR(MAX) prevents truncation of the dynamic SQL.
+        SET @SQL = CAST(N'' AS NVARCHAR(MAX)) + N'
+SELECT
+    TRY_CONVERT(INT, RecordID) AS RecordID,
+    NULLIF(LTRIM(RTRIM(TRY_CONVERT(VARCHAR(100), CarModel))), '''') AS CarModel,
+    NULLIF(LTRIM(RTRIM(TRY_CONVERT(VARCHAR(20), EnergyClass))), '''') AS EnergyClass,
+    TRY_CONVERT(INT, ManufactureYear) AS ManufactureYear,
+    TRY_CONVERT(DECIMAL(18,2), BasePrice) AS BasePrice,
+    TRY_CONVERT(DATE, FileMonth) AS FileMonth,
+    NULLIF(LTRIM(RTRIM(TRY_CONVERT(VARCHAR(20), CustomerRiskTier))), '''') AS CustomerRiskTier
+INTO #CarInformation_Staging
+FROM dbo.' + QUOTENAME(@SourceTable) + N';
+
+SELECT @StagedRows = COUNT(*) FROM #CarInformation_Staging;
+
+IF @StagedRows = 0
+    THROW 50003, ''The staging table contains no records.'', 1;
+
+IF EXISTS (
+    SELECT 1 FROM #CarInformation_Staging
+    WHERE RecordID IS NULL
+       OR CarModel IS NULL OR LTRIM(RTRIM(CarModel)) = ''''
+       OR EnergyClass IS NULL OR CustomerRiskTier IS NULL
+       OR ManufactureYear IS NULL OR BasePrice IS NULL
+       OR BasePrice <= 0 OR FileMonth IS NULL
+       OR ManufactureYear > YEAR(FileMonth)
+)
+    THROW 50004, ''Invalid required values in staging data.'', 1;
+
+IF EXISTS (
+    SELECT 1 FROM #CarInformation_Staging
+    GROUP BY RecordID HAVING COUNT(*) > 1
+)
+    THROW 50010, ''Duplicate RecordID in staging data.'', 1;
+
+IF EXISTS (
+    SELECT 1 FROM #CarInformation_Staging AS s
+    LEFT JOIN dbo.EnergyClassMargin AS e ON e.EnergyClass = s.EnergyClass
+    LEFT JOIN dbo.CreditRiskTier AS c ON c.RiskTier = s.CustomerRiskTier
+    WHERE e.EnergyClass IS NULL OR c.RiskTier IS NULL
+)
+    THROW 50005, ''Missing energy class or credit risk reference.'', 1;
+
+IF EXISTS (
+    SELECT 1 FROM #CarInformation_Staging AS s
+    WHERE (
+        SELECT COUNT(*) FROM dbo.DepreciationRates AS d
+        WHERE YEAR(s.FileMonth) - s.ManufactureYear BETWEEN d.MinYear AND d.MaxYear
+    ) <> 1
+)
+    THROW 50006, ''Invalid or ambiguous depreciation rate match.'', 1;
+
+IF EXISTS (
+    SELECT 1 FROM #CarInformation_Staging AS s
+    WHERE NOT EXISTS (
+        SELECT 1 FROM dbo.InterestRates AS i
+        WHERE i.EffectiveDate <= s.FileMonth
+    )
+)
+    THROW 50007, ''No applicable interest rate found.'', 1;
+
+IF EXISTS (
+    SELECT 1 FROM #CarInformation_Staging
+    WHERE CONVERT(CHAR(6), FileMonth, 112) <> @ExpectedYearMonth
+)
+    THROW 50009, ''Staging records do not match the requested month.'', 1;
+
+-- Interest rates are stored as percentage values (e.g., 11.75).
 SELECT
     s.RecordID,
     s.CarModel,
@@ -251,17 +365,23 @@ SELECT
     s.ManufactureYear,
     s.BasePrice,
     s.CustomerRiskTier,
-    (r.BaseInterestRate + e.MarginRate + c.RiskAdjustment) AS FinalInterestRate,
-    CAST(s.BasePrice * (1 + (r.BaseInterestRate + e.MarginRate + c.RiskAdjustment) / 100.0)
-        / 36 AS DECIMAL(18,2)) AS EstimatedMonthlyPayment,
-    CAST(s.BasePrice * 0.10 AS DECIMAL(18,2)) AS DepreciatedValue,
-    CAST(s.BasePrice * ((r.BaseInterestRate + e.MarginRate + c.RiskAdjustment) / 100.0)
-        - s.BasePrice * (1 - 0.10) AS DECIMAL(18,2)) AS EstimatedProfit,
+    (rate.BaseInterestRate + e.MarginRate + c.RiskAdjustment) AS FinalInterestRate,
+    CAST(
+        s.BasePrice * (1 + ((rate.BaseInterestRate + e.MarginRate + c.RiskAdjustment) / 100.0))
+            / @SamplePaymentMonths
+        AS DECIMAL(18,2)
+    ) AS EstimatedMonthlyPayment,
+    CAST(s.BasePrice * @SampleDepreciationRate AS DECIMAL(18,2)) AS DepreciatedValue,
+    CAST(
+        s.BasePrice * ((rate.BaseInterestRate + e.MarginRate + c.RiskAdjustment) / 100.0)
+            - s.BasePrice * (1 - @SampleDepreciationRate)
+        AS DECIMAL(18,2)
+    ) AS EstimatedProfit,
     s.FileMonth AS DataMonth,
-    r.BaseInterestRate,
-    r.EffectiveDate AS EffectiveRateDate
-INTO dbo.' + QUOTENAME(@TargetTable) + N'
-FROM dbo.' + QUOTENAME(@SourceTable) + N' AS s
+    rate.BaseInterestRate,
+    rate.EffectiveDate AS EffectiveRateDate
+INTO #LoanProfitEstimates
+FROM #CarInformation_Staging AS s
 INNER JOIN dbo.EnergyClassMargin AS e ON s.EnergyClass = e.EnergyClass
 INNER JOIN dbo.CreditRiskTier AS c ON s.CustomerRiskTier = c.RiskTier
 OUTER APPLY (
@@ -269,9 +389,81 @@ OUTER APPLY (
     FROM dbo.InterestRates AS i
     WHERE i.EffectiveDate <= s.FileMonth
     ORDER BY i.EffectiveDate DESC, i.RateId DESC
-) AS r;
+) AS rate;
+
+SELECT @OutputRows = COUNT(*) FROM #LoanProfitEstimates;
+IF @OutputRows <> @StagedRows
+    THROW 50012, ''Staged and transformed row counts do not match.'', 1;
+
+SELECT @FallbackRows = COUNT(*)
+FROM #LoanProfitEstimates
+WHERE CONVERT(CHAR(6), EffectiveRateDate, 112) < @ExpectedYearMonth;
+
+-- The monthly result table is replaced within the transaction.
+IF OBJECT_ID(N''dbo.' + @TargetTable + N''', N''U'') IS NOT NULL
+    DROP TABLE dbo.' + QUOTENAME(@TargetTable) + N';
+
+SELECT * INTO dbo.' + QUOTENAME(@TargetTable) + N'
+FROM #LoanProfitEstimates;
+
+IF @@ROWCOUNT <> @OutputRows
+    THROW 50013, ''The output table row count does not match.'', 1;
 ';
 
-    EXEC sys.sp_executesql @SQL;
+        EXEC sys.sp_executesql
+            @SQL,
+            N'@ExpectedYearMonth CHAR(6), @StagedRows INT OUTPUT,
+              @OutputRows INT OUTPUT, @FallbackRows INT OUTPUT,
+              @SamplePaymentMonths INT, @SampleDepreciationRate DECIMAL(5,2)',
+            @ExpectedYearMonth = @YearMonth,
+            @StagedRows = @StagedRows OUTPUT,
+            @OutputRows = @OutputRows OUTPUT,
+            @FallbackRows = @FallbackRows OUTPUT,
+            @SamplePaymentMonths = @SamplePaymentMonths,
+            @SampleDepreciationRate = @SampleDepreciationRate;
+
+        COMMIT TRANSACTION;
+
+        IF @FallbackRows > 0
+            SET @Warning = CONCAT(
+                N'Base interest rate for ', @YearMonth,
+                N' was missing for ', @FallbackRows,
+                N' record(s); the most recent previous rate was used.'
+            );
+
+        UPDATE dbo.EtlExecutionLog
+        SET FinishedAt = SYSDATETIME(),
+            Status = 'Succeeded',
+            StagedRows = @StagedRows,
+            OutputRows = @OutputRows,
+            FallbackRateRows = @FallbackRows,
+            WarningMessage = @Warning
+        WHERE RunId = @RunId;
+
+
+        SELECT @RunId AS RunId,
+               @YearMonth AS YearMonth,
+               @StagedRows AS StagedRows,
+               @OutputRows AS OutputRows,
+               @FallbackRows AS FallbackRateRows,
+               @TargetTable AS OutputTable;
+    END TRY
+    BEGIN CATCH
+        IF XACT_STATE() <> 0
+            ROLLBACK TRANSACTION;
+
+        UPDATE dbo.EtlExecutionLog
+        SET FinishedAt = SYSDATETIME(),
+            Status = 'Failed',
+            StagedRows = @StagedRows,
+            OutputRows = @OutputRows,
+            FallbackRateRows = @FallbackRows,
+            ErrorNumber = ERROR_NUMBER(),
+            ErrorMessage = ERROR_MESSAGE()
+        WHERE RunId = @RunId;
+
+        THROW;
+    END CATCH;
 END;
 GO
+
