@@ -219,3 +219,59 @@ BEGIN
     );
 END;
 GO
+
+-- 2. Ditt jobbsteg (Stored Procedure):
+CREATE OR ALTER PROCEDURE dbo.usp_GenerateLoanProfitEstimates
+    @YearMonth CHAR(6) = NULL
+AS
+BEGIN
+    SET NOCOUNT ON;
+
+    IF @YearMonth IS NULL
+        SET @YearMonth = CONVERT(CHAR(6), GETDATE(), 112);
+
+    IF TRY_CONVERT(DATE, @YearMonth + '01', 112) IS NULL
+        THROW 50001, 'Invalid month. Expected YYYYMM.', 1;
+
+    DECLARE @SourceTable SYSNAME = N'CarInformation_' + @YearMonth;
+    DECLARE @TargetTable SYSNAME = N'LoanProfitEstimates_' + @YearMonth;
+    DECLARE @SQL NVARCHAR(MAX);
+
+    IF OBJECT_ID(N'dbo.' + @SourceTable, N'U') IS NULL
+        THROW 50002, 'Monthly source table was not found.', 1;
+
+    SET @SQL = CAST(N'' AS NVARCHAR(MAX)) + N'
+IF OBJECT_ID(N''dbo.' + @TargetTable + N''', N''U'') IS NOT NULL
+    DROP TABLE dbo.' + QUOTENAME(@TargetTable) + N';
+
+SELECT
+    s.RecordID,
+    s.CarModel,
+    s.EnergyClass,
+    s.ManufactureYear,
+    s.BasePrice,
+    s.CustomerRiskTier,
+    (r.BaseInterestRate + e.MarginRate + c.RiskAdjustment) AS FinalInterestRate,
+    CAST(s.BasePrice * (1 + (r.BaseInterestRate + e.MarginRate + c.RiskAdjustment) / 100.0)
+        / 36 AS DECIMAL(18,2)) AS EstimatedMonthlyPayment,
+    CAST(s.BasePrice * 0.10 AS DECIMAL(18,2)) AS DepreciatedValue,
+    CAST(s.BasePrice * ((r.BaseInterestRate + e.MarginRate + c.RiskAdjustment) / 100.0)
+        - s.BasePrice * (1 - 0.10) AS DECIMAL(18,2)) AS EstimatedProfit,
+    s.FileMonth AS DataMonth,
+    r.BaseInterestRate,
+    r.EffectiveDate AS EffectiveRateDate
+INTO dbo.' + QUOTENAME(@TargetTable) + N'
+FROM dbo.' + QUOTENAME(@SourceTable) + N' AS s
+INNER JOIN dbo.EnergyClassMargin AS e ON s.EnergyClass = e.EnergyClass
+INNER JOIN dbo.CreditRiskTier AS c ON s.CustomerRiskTier = c.RiskTier
+OUTER APPLY (
+    SELECT TOP (1) i.BaseInterestRate, i.EffectiveDate
+    FROM dbo.InterestRates AS i
+    WHERE i.EffectiveDate <= s.FileMonth
+    ORDER BY i.EffectiveDate DESC, i.RateId DESC
+) AS r;
+';
+
+    EXEC sys.sp_executesql @SQL;
+END;
+GO
